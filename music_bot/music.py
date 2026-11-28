@@ -17,6 +17,7 @@ class Track:
     artist: str | None
     duration: float | None
     url: str
+    source: str
 
 
 class TrackNotFoundError(Exception):
@@ -47,7 +48,7 @@ def search_track(query: str) -> Track:
             entry = next((item for item in entries or [] if item), result)
             if not entry:
                 raise TrackNotFoundError
-            return _track_from_entry(entry, query)
+            return _track_from_entry(entry, query, _source_name(query))
 
         candidates: list[Track] = []
         errors: list[yt_dlp.utils.DownloadError] = []
@@ -66,7 +67,8 @@ def search_track(query: str) -> Track:
             entries = result.get("entries") if result else None
             entry = next((item for item in entries or [] if item), None)
             if entry:
-                candidates.append(_track_from_entry(entry, query))
+                source = "YouTube" if prefix.startswith("yt") else "SoundCloud"
+                candidates.append(_track_from_entry(entry, query, source))
 
     if candidates:
         normalized_query = _normalize(query)
@@ -83,7 +85,7 @@ def search_track(query: str) -> Track:
     raise TrackNotFoundError
 
 
-def _track_from_entry(entry: dict, query: str) -> Track:
+def _track_from_entry(entry: dict, query: str, source: str) -> Track:
     url = entry.get("webpage_url") or entry.get("original_url")
     if not url:
         raise TrackNotFoundError
@@ -103,7 +105,17 @@ def _track_from_entry(entry: dict, query: str) -> Track:
         artist=artist,
         duration=duration,
         url=url,
+        source=source,
     )
+
+
+def _source_name(url: str) -> str:
+    hostname = (urlparse(url).hostname or "").casefold()
+    if "youtube" in hostname or hostname == "youtu.be":
+        return "YouTube"
+    if "soundcloud" in hostname:
+        return "SoundCloud"
+    return hostname or "Другой источник"
 
 
 def _normalize(value: str) -> str:

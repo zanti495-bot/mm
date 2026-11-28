@@ -8,7 +8,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from music_bot.download_queue import DownloadQueue
 from music_bot.handlers import router
 from music_bot.settings import BOT_TOKEN
-from music_bot.storage import initialize
+from music_bot.storage import get_priority_user_ids, get_runtime_settings, initialize
 
 
 async def main() -> None:
@@ -18,7 +18,13 @@ async def main() -> None:
     await asyncio.to_thread(static_ffmpeg.add_paths, weak=True)
     await initialize()
     bot = Bot(token=BOT_TOKEN)
-    download_queue = DownloadQueue(bot)
+    runtime_settings = await get_runtime_settings()
+    download_queue = DownloadQueue(
+        bot,
+        max_pending=runtime_settings["max_pending_downloads"],
+        max_duration_seconds=runtime_settings["max_duration_minutes"] * 60,
+        priority_user_ids=await get_priority_user_ids(),
+    )
     download_queue.start()
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(router)

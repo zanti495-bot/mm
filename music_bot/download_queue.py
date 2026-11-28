@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import tempfile
+from collections import deque
 from dataclasses import dataclass
 
 import yt_dlp
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class DownloadJob:
     chat_id: int
+    user_id: int
+    username: str | None
     query: str
     request_id: int
     status_message_id: int
@@ -48,6 +51,8 @@ class DownloadQueue:
         bot: Bot,
         worker_count: int = DOWNLOAD_WORKERS,
         max_pending: int = MAX_PENDING_DOWNLOADS,
+        max_duration_seconds: int = MAX_DURATION_SECONDS,
+        priority_user_ids: set[int] | None = None,
     ) -> None:
         if worker_count < 1:
             raise ValueError("worker_count must be at least one")
@@ -56,12 +61,19 @@ class DownloadQueue:
 
         self.bot = bot
         self.worker_count = worker_count
-        self._queue: asyncio.Queue[DownloadJob | None] = asyncio.Queue(
-            maxsize=max_pending
-        )
+        self._max_pending = max_pending
+        self._max_duration_seconds = max_duration_seconds
+        self._priority_user_ids = set(priority_user_ids or ())
+        self._priority_queue: deque[DownloadJob] = deque()
+        self._normal_queue: deque[DownloadJob] = deque()
+        self._active: dict[int, DownloadJob] = {}
+        self._condition = asyncio.Condition()
         self._workers: list[asyncio.Task[None]] = []
-        self._active_workers = 0
         self._closing = False
+
+    @property
+    def priority_user_ids(self) -> frozenset[int]:
+        return frozenset(self._priority_user_ids)
 
     def start(self) -> None:
         if self._workers:
@@ -71,51 +83,120 @@ class DownloadQueue:
             for index in range(1, self.worker_count + 1)
         ]
 
-    def enqueue(self, job: DownloadJob) -> int:
-        if self._closing or not self._workers:
-            raise QueueClosedError
-        if self._queue.full():
-            raise QueueFullError
+    async def enqueue(self, job: DownloadJob) -> None:
+        async with self._condition:
+            if self._closing or not self._workers:
+                raise QueueClosedError
+            if len(self._priority_queue) + len(self._normal_queue) >= self._max_pending:
+                raise QueueFullError
+            target_queue = (
+                self._priority_queue
+                if job.user_id in self._priority_user_ids
+                else self._normal_queue
+            )
+            target_queue.append(job)
+            self._condition.notify()
 
-        jobs_ahead = self._active_workers + self._queue.qsize()
-        self._queue.put_nowait(job)
-        return jobs_ahead
+    async def set_user_priority(self, user_id: int, enabled: bool) -> None:
+        async with self._condition:
+            if enabled:
+                self._priority_user_ids.add(user_id)
+            else:
+                self._priority_user_ids.discard(user_id)
+
+    async def set_limits(self, max_pending: int, max_duration_seconds: int) -> None:
+        if max_pending < 1:
+            raise ValueError("max_pending must be at least one")
+        if max_duration_seconds < 60:
+            raise ValueError("max_duration_seconds must be at least 60")
+        async with self._condition:
+            self._max_pending = max_pending
+            self._max_duration_seconds = max_duration_seconds
+
+    async def snapshot(self) -> tuple[list[DownloadJob], list[DownloadJob]]:
+        async with self._condition:
+            pending = list(self._priority_queue) + list(self._normal_queue)
+            return list(self._active.values()), pending
+
+    async def cancel_pending(self, request_id: int) -> bool:
+        async with self._condition:
+            for pending_queue in (self._priority_queue, self._normal_queue):
+                for index, job in enumerate(pending_queue):
+                    if job.request_id == request_id:
+                        del pending_queue[index]
+                        self._condition.notify_all()
+                        break
+                else:
+                    continue
+                break
+            else:
+                return False
+
+        await storage.finish_request(request_id, "admin_cancelled")
+        await self._set_status(job, "Администратор отменил запрос.")
+        return True
+
+    async def cancel_user_pending(self, user_id: int) -> int:
+        cancelled: list[DownloadJob] = []
+        async with self._condition:
+            for pending_queue in (self._priority_queue, self._normal_queue):
+                retained = deque()
+                while pending_queue:
+                    job = pending_queue.popleft()
+                    if job.user_id == user_id:
+                        cancelled.append(job)
+                    else:
+                        retained.append(job)
+                pending_queue.extend(retained)
+            if cancelled:
+                self._condition.notify_all()
+
+        for job in cancelled:
+            await storage.finish_request(job.request_id, "admin_cancelled")
+            await self._set_status(job, "Запрос отменён администратором.")
+        return len(cancelled)
 
     async def stop(self) -> None:
         if not self._workers:
             return
 
-        self._closing = True
-        await self._queue.join()
-        for _ in self._workers:
-            self._queue.put_nowait(None)
+        async with self._condition:
+            self._closing = True
+            self._condition.notify_all()
         await asyncio.gather(*self._workers)
         self._workers.clear()
 
     async def _worker(self) -> None:
         while True:
-            job = await self._queue.get()
-            try:
-                if job is None:
+            async with self._condition:
+                while (
+                    not self._priority_queue
+                    and not self._normal_queue
+                    and not self._closing
+                ):
+                    await self._condition.wait()
+                if self._closing and not self._priority_queue and not self._normal_queue:
                     return
+                queue = self._priority_queue or self._normal_queue
+                job = queue.popleft()
+                self._active[job.request_id] = job
 
-                self._active_workers += 1
-                try:
-                    await self._process(job)
-                except Exception:
-                    logger.exception(
-                        "Unexpected failure processing request %s",
-                        job.request_id,
-                    )
-                    await self._fail(
-                        job,
-                        "worker_error",
-                        "Не удалось обработать запрос. Попробуй ещё раз позже.",
-                    )
-                finally:
-                    self._active_workers -= 1
+            try:
+                await self._process(job)
+            except Exception:
+                logger.exception(
+                    "Unexpected failure processing request %s",
+                    job.request_id,
+                )
+                await self._fail(
+                    job,
+                    "worker_error",
+                    "Не удалось обработать запрос. Попробуй ещё раз позже.",
+                )
             finally:
-                self._queue.task_done()
+                async with self._condition:
+                    self._active.pop(job.request_id, None)
+                    self._condition.notify_all()
 
     async def _process(self, job: DownloadJob) -> None:
         await self._set_status(job, "Ищу...")
@@ -137,6 +218,7 @@ class DownloadQueue:
             )
             return
 
+        await storage.set_request_source(job.request_id, track.source)
         if track.duration is None:
             await self._fail(
                 job,
@@ -144,11 +226,12 @@ class DownloadQueue:
                 "Не удалось определить длительность трека.",
             )
             return
-        if track.duration > MAX_DURATION_SECONDS:
+        if track.duration > self._max_duration_seconds:
             await self._fail(
                 job,
                 "too_long",
-                "Трек длиннее 20 минут — скачивание отменено.",
+                f"Трек длиннее {self._max_duration_seconds // 60} минут — "
+                "скачивание отменено.",
             )
             return
 

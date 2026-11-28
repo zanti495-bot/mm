@@ -2,7 +2,10 @@ import asyncio
 import csv
 import io
 import logging
+import shutil
+import sys
 from datetime import datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -32,6 +35,9 @@ from music_bot.keyboards import (
     MAIN_KEYBOARD,
     admin_back_keyboard,
     admin_keyboard,
+    admin_queue_keyboard,
+    admin_settings_keyboard,
+    admin_user_keyboard,
     broadcast_cancel_keyboard,
     broadcast_confirmation_keyboard,
     search_again_keyboard,
@@ -48,6 +54,11 @@ class BroadcastFlow(StatesGroup):
     sending = State()
 
 
+class AdminFlow(StatesGroup):
+    waiting_for_username = State()
+    waiting_for_setting = State()
+
+
 async def _register_user(user: User) -> None:
     await storage.register_user(user.id, user.username, user.full_name)
 
@@ -62,6 +73,103 @@ def _period_starts() -> tuple[tuple[str, float], ...]:
         ("Эта неделя", week_start.timestamp()),
         ("Этот месяц", month_start.timestamp()),
     )
+
+
+async def _admin_queue_view(
+    callback: CallbackQuery,
+    download_queue: DownloadQueue,
+    page: int = 0,
+) -> None:
+    active_jobs, pending_jobs = await download_queue.snapshot()
+    page_count = (len(pending_jobs) + 9) // 10
+    page = min(max(0, page), max(0, page_count - 1))
+    lines = [
+        f"Очередь загрузок: активных — {len(active_jobs)}, "
+        f"ожидают — {len(pending_jobs)}."
+    ]
+    for job in active_jobs[:5]:
+        lines.append(
+            f"\n▶ #{job.request_id} @{job.username or 'без username'}: "
+            f"{job.query[:80]}"
+        )
+    if not active_jobs:
+        lines.append("\nАктивных заданий нет.")
+    page_jobs = pending_jobs[page * 10 : page * 10 + 10]
+    for job in page_jobs:
+        priority = "⭐ " if job.user_id in download_queue.priority_user_ids else ""
+        lines.append(
+            f"\n{priority}⏳ #{job.request_id} "
+            f"@{job.username or 'без username'}: {job.query[:80]}"
+        )
+    if not pending_jobs:
+        lines.append("\nОжидающих заданий нет.")
+    if page_count > 1:
+        lines.append(f"\nСтраница {page + 1} из {page_count}.")
+    await _edit_admin_message(
+        callback,
+        "".join(lines),
+        admin_queue_keyboard(page_jobs, page, len(pending_jobs)),
+    )
+
+
+async def _admin_user_view(
+    callback: CallbackQuery,
+    user_id: int,
+) -> None:
+    user = await storage.get_user(user_id)
+    if user is None:
+        await callback.answer("Пользователь не найден.", show_alert=True)
+        return
+    username = f"@{user['username']}" if user["username"] else "не указан"
+    last_request = user.get("last_request")
+    last_request_text = (
+        datetime.fromtimestamp(last_request).astimezone().strftime("%Y-%m-%d %H:%M")
+        if last_request
+        else "нет"
+    )
+    text = (
+        f"Пользователь: {user['full_name']}\n"
+        f"Username: {username}\n"
+        f"ID: {user['user_id']}\n"
+        f"Запросов: {user.get('request_count', 0)}\n"
+        f"Последний запрос: {last_request_text}\n"
+        f"Приоритет: {'включён' if user['priority'] else 'выключен'}\n"
+        f"Блокировка: {'включена' if user['is_banned'] else 'выключена'}"
+    )
+    await _edit_admin_message(
+        callback,
+        text,
+        admin_user_keyboard(
+            user_id,
+            bool(user["priority"]),
+            bool(user["is_banned"]),
+        ),
+    )
+
+
+async def _binary_version(name: str) -> str:
+    executable = shutil.which(name)
+    if executable is None:
+        return "не найден"
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            "-version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+    except (OSError, TimeoutError) as error:
+        return f"ошибка проверки ({error})"
+    first_line = output.decode(errors="replace").splitlines()
+    return first_line[0] if first_line else "версия не определена"
+
+
+def _package_version(package: str) -> str:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return "не установлен"
 
 
 async def _edit_admin_message(
@@ -84,13 +192,15 @@ async def start_handler(message: Message) -> None:
     user = message.from_user
     if user:
         await _register_user(user)
+    runtime_settings = await storage.get_runtime_settings()
     greeting = f"🎧 Привет, {user.first_name}!\n\n" if user else "🎧 Привет!\n\n"
     await message.answer(
         greeting
         + "Отправь название песни или ссылку на неё — я найду трек "
         "и пришлю аудио.\n\n"
         "Для более точного поиска добавь имя исполнителя.\n"
-        "⏱️ Максимальная длительность — 20 минут.",
+        f"⏱️ Максимальная длительность — "
+        f"{runtime_settings['max_duration_minutes']} минут.",
         reply_markup=MAIN_KEYBOARD,
     )
 
@@ -102,7 +212,7 @@ async def help_button_handler(message: Message) -> None:
     await message.answer(
         "🎵 Отправь название песни и, если знаешь, исполнителя — "
         "или пришли ссылку на трек. Я найду и отправлю аудио.\n"
-        "⏱️ Принимаются треки длительностью до 20 минут.",
+        "⏱️ Длительность трека можно уточнить командой /start.",
         reply_markup=MAIN_KEYBOARD,
     )
 
@@ -163,6 +273,8 @@ def _users_csv(users: list[dict]) -> bytes:
             "first_seen",
             "last_seen",
             "blocked",
+            "banned",
+            "priority",
         ]
     )
     for user in users:
@@ -174,6 +286,8 @@ def _users_csv(users: list[dict]) -> bytes:
                 datetime.fromtimestamp(user["first_seen"]).astimezone().isoformat(),
                 datetime.fromtimestamp(user["last_seen"]).astimezone().isoformat(),
                 bool(user["is_blocked"]),
+                bool(user["is_banned"]),
+                bool(user["priority"]),
             ]
         )
     return output.getvalue().encode("utf-8-sig")
@@ -233,6 +347,7 @@ async def _send_broadcast(
 async def admin_callback_handler(
     callback: CallbackQuery,
     state: FSMContext,
+    download_queue: DownloadQueue,
 ) -> None:
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("Доступ запрещён.", show_alert=True)
@@ -262,6 +377,173 @@ async def admin_callback_handler(
             "\n".join(lines),
             admin_back_keyboard(),
         )
+    elif data == "admin:sources":
+        lines = ["Статистика источников:"]
+        for label, since in _period_starts():
+            lines.append(f"\n{label}:")
+            source_stats = await storage.get_source_stats(since)
+            if not source_stats:
+                lines.append(" данных пока нет")
+                continue
+            for item in source_stats:
+                lines.append(
+                    f" {item['source']}: найдено {item['total']}, "
+                    f"успешно отправлено {item['sent']}"
+                )
+        await _edit_admin_message(
+            callback,
+            "\n".join(lines),
+            admin_back_keyboard(),
+        )
+    elif data == "admin:diagnostics":
+        diagnostics = await asyncio.gather(
+            _binary_version("ffmpeg"),
+            _binary_version("ffprobe"),
+        )
+        await _edit_admin_message(
+            callback,
+            "Диагностика окружения:\n"
+            f"Python: {sys.version.split()[0]}\n"
+            f"aiogram: {_package_version('aiogram')}\n"
+            f"yt-dlp: {_package_version('yt-dlp')}\n"
+            f"FFmpeg: {diagnostics[0]}\n"
+            f"FFprobe: {diagnostics[1]}",
+            admin_back_keyboard(),
+        )
+    elif data == "admin:user:lookup":
+        await state.clear()
+        await state.set_state(AdminFlow.waiting_for_username)
+        await _edit_admin_message(
+            callback,
+            "Отправь username пользователя, например @music_fan.\n"
+            "Пользователь должен хотя бы раз запустить бота.",
+            admin_back_keyboard(),
+        )
+    elif data in {"admin:queue", "admin:queue:refresh"}:
+        await _admin_queue_view(callback, download_queue)
+    elif data.startswith("admin:queue:page:"):
+        try:
+            page = max(0, int(data.rsplit(":", 1)[1]))
+        except ValueError:
+            await callback.answer("Некорректная страница.", show_alert=True)
+            return
+        await _admin_queue_view(callback, download_queue, page)
+    elif data.startswith("admin:queue:cancel:"):
+        try:
+            request_id = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            await callback.answer("Некорректный номер запроса.", show_alert=True)
+            return
+        cancelled = await download_queue.cancel_pending(request_id)
+        if cancelled:
+            await callback.answer("Запрос отменён.")
+        else:
+            await callback.answer(
+                "Запрос уже обрабатывается или отсутствует.",
+                show_alert=True,
+            )
+        await _admin_queue_view(callback, download_queue)
+        return
+    elif data == "admin:settings":
+        settings = await storage.get_runtime_settings()
+        await _edit_admin_message(
+            callback,
+            "Лимиты и защита от спама:\n"
+            f"Максимальная длительность: "
+            f"{settings['max_duration_minutes']} мин.\n"
+            f"Размер ожидающей очереди: "
+            f"{settings['max_pending_downloads']} запросов.\n"
+            f"Пауза пользователя: "
+            f"{settings['spam_cooldown_seconds']} сек.\n"
+            f"Запросов от пользователя в час: "
+            f"{settings['max_requests_per_hour']}.",
+            admin_settings_keyboard(),
+        )
+    elif data.startswith("admin:setting:"):
+        setting_key = data.removeprefix("admin:setting:")
+        setting_prompts = {
+            "max_duration_minutes": (
+                "max_duration_minutes",
+                "Введи максимальную длительность трека в минутах (1–60).",
+            ),
+            "max_pending_downloads": (
+                "max_pending_downloads",
+                "Введи максимальный размер ожидающей очереди (1–500).",
+            ),
+            "spam_cooldown_seconds": (
+                "spam_cooldown_seconds",
+                "Введи паузу между запросами одного пользователя в секундах (0–3600).",
+            ),
+            "max_requests_per_hour": (
+                "max_requests_per_hour",
+                "Введи лимит запросов на пользователя в час (1–100).",
+            ),
+        }
+        setting_info = setting_prompts.get(setting_key)
+        if setting_info is None:
+            await callback.answer("Неизвестный параметр.", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(setting_key=setting_info[0])
+        await state.set_state(AdminFlow.waiting_for_setting)
+        await _edit_admin_message(
+            callback,
+            setting_info[1],
+            admin_back_keyboard(),
+        )
+    elif data == "admin:broadcasts":
+        history = await storage.get_broadcast_history()
+        lines = ["Последние рассылки:"]
+        for item in history:
+            sent_at = datetime.fromtimestamp(item["created_at"]).astimezone()
+            lines.append(
+                f"\n{sent_at:%Y-%m-%d %H:%M} — отправлено {item['sent']}/"
+                f"{item['total']}, ошибок {item['failed']} "
+                f"(админ {item['admin_id']})"
+            )
+        if not history:
+            lines.append("\nРассылок пока не было.")
+        await _edit_admin_message(
+            callback,
+            "\n".join(lines),
+            admin_back_keyboard(),
+        )
+    elif data.startswith("admin:user:priority:"):
+        try:
+            _, _, _, raw_user_id, raw_enabled = data.split(":")
+            user_id = int(raw_user_id)
+            enabled = bool(int(raw_enabled))
+        except ValueError:
+            await callback.answer("Некорректные данные пользователя.", show_alert=True)
+            return
+        await storage.set_user_priority(user_id, enabled)
+        await download_queue.set_user_priority(user_id, enabled)
+        await _admin_user_view(callback, user_id)
+    elif data.startswith("admin:user:ban:"):
+        try:
+            _, _, _, raw_user_id, raw_banned = data.split(":")
+            user_id = int(raw_user_id)
+            banned = bool(int(raw_banned))
+        except ValueError:
+            await callback.answer("Некорректные данные пользователя.", show_alert=True)
+            return
+        if banned and user_id in ADMIN_IDS:
+            await callback.answer(
+                "Нельзя заблокировать администратора.",
+                show_alert=True,
+            )
+            return
+        await storage.set_user_banned(user_id, banned)
+        cancelled_count = (
+            await download_queue.cancel_user_pending(user_id) if banned else 0
+        )
+        await _admin_user_view(callback, user_id)
+        if banned:
+            await callback.answer(
+                f"Пользователь заблокирован. Отменено ожидающих запросов: "
+                f"{cancelled_count}."
+            )
+            return
     elif data == "admin:export_users":
         users = await storage.export_users()
         document = BufferedInputFile(
@@ -326,6 +608,8 @@ async def admin_callback_handler(
             chat_id=admin_chat_id,
             text=f"Начинаю рассылку для {len(recipients)} пользователей…",
         )
+        sent = 0
+        failed = 0
         try:
             sent, failed = await _send_broadcast(
                 callback.bot,
@@ -340,6 +624,12 @@ async def admin_callback_handler(
                 f"Ошибок: {failed}."
             )
         finally:
+            await storage.record_broadcast(
+                callback.from_user.id,
+                len(recipients),
+                sent,
+                failed,
+            )
             await state.clear()
         return
     elif data == "admin:maintenance":
@@ -420,9 +710,104 @@ async def broadcast_message_handler(
     recipient_count = len(await storage.broadcast_user_ids())
     await message.answer(
         "Предпросмотр выше. Рассылка отправит сообщение "
-        f"{recipient_count} пользователям, которые не отписались.\n"
+        f"{recipient_count} пользователям, которые не заблокировали бота.\n"
         "Отправить?",
         reply_markup=broadcast_confirmation_keyboard(),
+    )
+
+
+@router.message(AdminFlow.waiting_for_username)
+async def admin_username_handler(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    user = message.from_user
+    if not user or user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    username = (message.text or "").strip()
+    if username == "/cancel":
+        await state.clear()
+        await message.answer("Поиск пользователя отменён.")
+        return
+
+    await state.clear()
+    target = await storage.find_user_by_username(username)
+    if target is None:
+        await message.answer(
+            "Пользователь не найден. Он должен запустить бота хотя бы один раз."
+        )
+        return
+
+    last_request = target.get("last_request")
+    last_request_text = (
+        datetime.fromtimestamp(last_request).astimezone().strftime("%Y-%m-%d %H:%M")
+        if last_request
+        else "нет"
+    )
+    await message.answer(
+        f"Пользователь: {target['full_name']}\n"
+        f"Username: @{target['username']}\n"
+        f"ID: {target['user_id']}\n"
+        f"Запросов: {target.get('request_count', 0)}\n"
+        f"Последний запрос: {last_request_text}\n"
+        f"Приоритет: {'включён' if target['priority'] else 'выключен'}\n"
+        f"Блокировка: {'включена' if target['is_banned'] else 'выключена'}",
+        reply_markup=admin_user_keyboard(
+            target["user_id"],
+            bool(target["priority"]),
+            bool(target["is_banned"]),
+        ),
+    )
+
+
+@router.message(AdminFlow.waiting_for_setting)
+async def admin_setting_handler(
+    message: Message,
+    state: FSMContext,
+    download_queue: DownloadQueue,
+) -> None:
+    user = message.from_user
+    if not user or user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    raw_value = (message.text or "").strip()
+    if raw_value == "/cancel":
+        await state.clear()
+        await message.answer("Изменение отменено.")
+        return
+
+    data = await state.get_data()
+    setting_key = data.get("setting_key")
+    ranges = {
+        "max_duration_minutes": (1, 60),
+        "max_pending_downloads": (1, 500),
+        "spam_cooldown_seconds": (0, 3600),
+        "max_requests_per_hour": (1, 100),
+    }
+    bounds = ranges.get(setting_key)
+    try:
+        value = int(raw_value)
+    except ValueError:
+        value = -1
+    if bounds is None or not bounds[0] <= value <= bounds[1]:
+        await message.answer(
+            "Нужно ввести целое число в допустимом диапазоне. "
+            "Отмена — /cancel."
+        )
+        return
+
+    await storage.set_runtime_setting(setting_key, value)
+    settings = await storage.get_runtime_settings()
+    await download_queue.set_limits(
+        max_pending=settings["max_pending_downloads"],
+        max_duration_seconds=settings["max_duration_minutes"] * 60,
+    )
+    await state.clear()
+    await message.answer(
+        f"Настройка сохранена: {value}.\n"
+        "Можно выбрать следующий параметр или открыть /admin.",
+        reply_markup=admin_settings_keyboard(),
     )
 
 
@@ -463,22 +848,44 @@ async def song_handler(
     if not user:
         return
 
-    await _register_user(user)
-    request_id = await storage.create_request(user.id)
+    if await storage.is_user_banned(user.id):
+        await message.answer("Тебе запрещено отправлять запросы этому боту.")
+        return
     if await storage.get_maintenance() and user.id not in ADMIN_IDS:
-        await storage.finish_request(request_id, "maintenance")
         await message.answer("Бот временно на техобслуживании. Попробуй позже.")
         return
 
+    rate_settings = await storage.get_runtime_settings()
+    cooldown = rate_settings["spam_cooldown_seconds"]
+    hourly_limit = rate_settings["max_requests_per_hour"]
+    if user.id in ADMIN_IDS:
+        cooldown = 0
+        hourly_limit = 10**9
+    request_id, retry_after = await storage.try_create_request(
+        user.id,
+        cooldown,
+        hourly_limit,
+    )
+    if request_id is None:
+        if await storage.claim_rate_limit_notice(user.id):
+            await message.answer(
+                "Слишком часто отправляешь запросы. "
+                f"Попробуй снова через {retry_after} сек."
+            )
+        return
+
+    await _register_user(user)
     status = await message.answer("Ищу...")
     job = DownloadJob(
         chat_id=message.chat.id,
+        user_id=user.id,
+        username=user.username,
         query=query,
         request_id=request_id,
         status_message_id=status.message_id,
     )
     try:
-        download_queue.enqueue(job)
+        await download_queue.enqueue(job)
     except QueueFullError:
         await storage.finish_request(request_id, "queue_full")
         await status.edit_text(
