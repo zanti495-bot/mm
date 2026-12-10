@@ -5,9 +5,11 @@ import io
 import logging
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 
+import aiosqlite
 import yt_dlp
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -21,9 +23,13 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineQuery,
-    InlineQueryResultAudio,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedAudio,
+    InputTextMessageContent,
     Message,
     User,
 )
@@ -35,7 +41,13 @@ from music_bot.download_queue import (
     QueueClosedError,
     QueueFullError,
 )
-from music_bot.music import TrackNotFoundError, search_inline_audio
+from music_bot.music import (
+    AudioFileNotCreatedError,
+    Track,
+    TrackNotFoundError,
+    download_track,
+    search_track,
+)
 from music_bot.keyboards import (
     MAIN_KEYBOARD,
     admin_back_keyboard,
@@ -47,11 +59,22 @@ from music_bot.keyboards import (
     broadcast_confirmation_keyboard,
     search_again_keyboard,
 )
-from music_bot.settings import ADMIN_IDS
+from music_bot.settings import (
+    ADMIN_IDS,
+    INLINE_CACHE_CHANNEL_ID,
+    MAX_AUDIO_SIZE_BYTES,
+)
 
 router = Router()
 logger = logging.getLogger(__name__)
-INLINE_QUERY_TIMEOUT_SECONDS = 8
+INLINE_QUERY_TIMEOUT_SECONDS = 6
+INLINE_CACHE_WAIT_SECONDS = 1
+MAX_INLINE_CACHE_TASKS = 4
+INLINE_CACHE_TASKS: dict[str, asyncio.Task[str]] = {}
+
+
+class InlineAudioTooLargeError(Exception):
+    pass
 
 
 class BroadcastFlow(StatesGroup):
@@ -178,6 +201,94 @@ def _package_version(package: str) -> str:
         return "не установлен"
 
 
+def _inline_track_key(track: Track) -> str:
+    cache_identity = f"{track.source}\0{track.url}\0{track.title}\0{track.artist or ''}"
+    return hashlib.sha256(cache_identity.encode()).hexdigest()
+
+
+async def _prepare_inline_audio(bot: Bot, track: Track, track_key: str) -> str:
+    if INLINE_CACHE_CHANNEL_ID is None:
+        raise RuntimeError("INLINE_CACHE_CHANNEL_ID is not configured.")
+
+    cached_file_id = await storage.get_inline_audio_file_id(track_key)
+    if cached_file_id:
+        return cached_file_id
+
+    with tempfile.TemporaryDirectory(prefix="telegram_inline_music_") as temp_dir:
+        audio_path = await asyncio.to_thread(download_track, track, temp_dir)
+        if audio_path.stat().st_size > MAX_AUDIO_SIZE_BYTES:
+            raise InlineAudioTooLargeError(
+                f"Inline audio exceeds {MAX_AUDIO_SIZE_BYTES} bytes."
+            )
+
+        message = await bot.send_audio(
+            chat_id=INLINE_CACHE_CHANNEL_ID,
+            audio=FSInputFile(audio_path),
+            title=track.title[:64],
+            performer=track.artist[:64] if track.artist else None,
+            caption=(
+                f"{track.title} — {track.artist}"
+                if track.artist
+                else track.title
+            ),
+        )
+        if message.audio is None:
+            raise AudioFileNotCreatedError(
+                "Telegram did not return an audio file after cache upload."
+            )
+
+        file_id = message.audio.file_id
+        await storage.save_inline_audio_file_id(track_key, file_id)
+        return file_id
+
+
+def _inline_cache_task_finished(
+    track_key: str,
+    task: asyncio.Task[str],
+) -> None:
+    if INLINE_CACHE_TASKS.get(track_key) is task:
+        del INLINE_CACHE_TASKS[track_key]
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error(
+            "Inline MP3 preparation failed for %s: %s",
+            track_key,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+def _get_or_start_inline_cache_task(
+    bot: Bot,
+    track: Track,
+    track_key: str,
+) -> asyncio.Task[str] | None:
+    task = INLINE_CACHE_TASKS.get(track_key)
+    if task is not None:
+        return task
+    if len(INLINE_CACHE_TASKS) >= MAX_INLINE_CACHE_TASKS:
+        return None
+
+    task = asyncio.create_task(
+        _prepare_inline_audio(bot, track, track_key),
+        name=f"inline-audio-{track_key[:12]}",
+    )
+    INLINE_CACHE_TASKS[track_key] = task
+    task.add_done_callback(
+        lambda completed: _inline_cache_task_finished(track_key, completed)
+    )
+    return task
+
+
+async def wait_for_inline_audio_tasks() -> None:
+    tasks = list(INLINE_CACHE_TASKS.values())
+    if not tasks:
+        return
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @router.inline_query()
 async def inline_music_search(inline_query: InlineQuery) -> None:
     query = inline_query.query.strip()
@@ -195,10 +306,23 @@ async def inline_music_search(inline_query: InlineQuery) -> None:
         await inline_query.answer([], cache_time=1, is_personal=True)
         return
 
+    if INLINE_CACHE_CHANNEL_ID is None:
+        logger.error(
+            "Inline search is disabled: set INLINE_CACHE_CHANNEL_ID to a private "
+            "Telegram channel where the bot can post audio."
+        )
+        await inline_query.answer([], **answer_options)
+        return
+
     runtime_settings = await storage.get_runtime_settings()
     try:
-        track, audio_url = await asyncio.wait_for(
-            asyncio.to_thread(search_inline_audio, query),
+        track = await asyncio.wait_for(
+            asyncio.to_thread(
+                search_track,
+                query,
+                socket_timeout=2,
+                retries=0,
+            ),
             timeout=INLINE_QUERY_TIMEOUT_SECONDS,
         )
     except (TrackNotFoundError, yt_dlp.utils.DownloadError, TimeoutError) as error:
@@ -212,17 +336,73 @@ async def inline_music_search(inline_query: InlineQuery) -> None:
         await inline_query.answer([], **answer_options)
         return
 
+    track_key = _inline_track_key(track)
+    try:
+        file_id = await storage.get_inline_audio_file_id(track_key)
+        if file_id is None:
+            task = _get_or_start_inline_cache_task(
+                inline_query.bot,
+                track,
+                track_key,
+            )
+            if task is None:
+                logger.warning("Inline MP3 cache is at capacity.")
+                await inline_query.answer([], **answer_options)
+                return
+
+            done, _ = await asyncio.wait(
+                {task},
+                timeout=INLINE_CACHE_WAIT_SECONDS,
+            )
+            if task not in done:
+                result_id = hashlib.sha256(
+                    f"{inline_query.id}:{track_key}".encode()
+                ).hexdigest()[:32]
+                result = InlineQueryResultArticle(
+                    id=result_id,
+                    title=f"⏳ Готовлю MP3: {track.title}"[:64],
+                    description="Нажми кнопку, чтобы проверить готовность.",
+                    input_message_content=InputTextMessageContent(
+                        message_text=(
+                            f"⏳ Готовлю MP3-файл «{track.title[:256]}». "
+                            "Нажми кнопку ниже через несколько секунд."
+                        )
+                    ),
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(
+                                    text="🔄 Проверить готовность",
+                                    switch_inline_query_current_chat=query,
+                                )
+                            ]
+                        ]
+                    ),
+                )
+                await inline_query.answer([result], **answer_options)
+                return
+            file_id = task.result()
+    except (
+        AudioFileNotCreatedError,
+        InlineAudioTooLargeError,
+        OSError,
+        TelegramAPIError,
+        TrackNotFoundError,
+        yt_dlp.utils.DownloadError,
+        aiosqlite.Error,
+        RuntimeError,
+    ) as error:
+        logger.warning("Could not prepare inline MP3 for %r: %s", query, error)
+        await inline_query.answer([], **answer_options)
+        return
+
     result_id = hashlib.sha256(
-        f"{inline_query.id}:{audio_url}".encode()
+        f"{inline_query.id}:{track_key}".encode()
     ).hexdigest()[:32]
-    title = track.title[:64]
     caption = f"{track.title} — {track.artist}" if track.artist else track.title
-    result = InlineQueryResultAudio(
+    result = InlineQueryResultCachedAudio(
         id=result_id,
-        audio_url=audio_url,
-        title=title,
-        performer=track.artist,
-        audio_duration=int(track.duration),
+        audio_file_id=file_id,
         caption=caption[:1024],
     )
     await inline_query.answer([result], **answer_options)

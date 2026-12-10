@@ -3,9 +3,10 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import yt_dlp
+from yt_dlp.extractor.mailru import MailRuMusicSearchIE
 
 logger = logging.getLogger(__name__)
 SEARCH_PREFIXES = ("ytsearch1:", "scsearch1:")
@@ -18,6 +19,7 @@ class Track:
     duration: float | None
     url: str
     source: str
+    download_url: str | None = None
 
 
 class TrackNotFoundError(Exception):
@@ -89,7 +91,43 @@ def _search_candidates(
         if entry:
             source = "YouTube" if prefix.startswith("yt") else "SoundCloud"
             candidates.append(_track_from_entry(entry, query, source))
+
+    try:
+        mailru_track = _search_mailru_track(ydl, query)
+    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as error:
+        logger.warning(
+            "Search failed for Mail.ru Music; trying the results found so far: %s",
+            error,
+        )
+        errors.append(
+            error
+            if isinstance(error, yt_dlp.utils.DownloadError)
+            else yt_dlp.utils.DownloadError(str(error))
+        )
+    else:
+        if mailru_track:
+            candidates.append(mailru_track)
     return candidates, errors
+
+
+def _search_mailru_track(ydl: yt_dlp.YoutubeDL, query: str) -> Track | None:
+    search_url = "https://my.mail.ru/music/search/" + quote(query, safe="")
+    extractor = MailRuMusicSearchIE(ydl)
+    extractor.initialize()
+    search = extractor._search(query, search_url, query, limit=1, offset=0)
+    music_data = search.get("MusicData")
+    if not music_data:
+        return None
+
+    entry = extractor._extract_track(music_data[0], fatal=False)
+    if not entry:
+        return None
+    track_id = entry.get("id")
+    if track_id:
+        entry["webpage_url"] = f"https://my.mail.ru/music/songs/track-{track_id}"
+    else:
+        entry["webpage_url"] = search_url
+    return _track_from_mailru_entry(entry, query)
 
 
 def _most_relevant_track(query: str, candidates: list[Track]) -> Track:
@@ -104,67 +142,10 @@ def _most_relevant_track(query: str, candidates: list[Track]) -> Track:
     )
 
 
-def _mp3_stream_url(info: dict) -> str:
-    formats = info.get("formats") or []
-    audio_formats = [
-        item
-        for item in formats
-        if item.get("url")
-        and item.get("ext") == "mp3"
-        and item.get("vcodec") == "none"
-        and (item.get("acodec") or "").startswith("mp3")
-        and urlparse(item["url"]).scheme in {"http", "https"}
-    ]
-    if not audio_formats:
-        raise TrackNotFoundError("No direct HTTP MP3 stream was found.")
-
-    best_format = max(
-        audio_formats,
-        key=lambda item: (
-            item.get("abr") or 0,
-            item.get("tbr") or 0,
-            item.get("quality") or 0,
-        ),
-    )
-    return best_format["url"]
-
-
-def search_inline_audio(query: str) -> tuple[Track, str]:
-    with yt_dlp.YoutubeDL(
-        _ydl_options(socket_timeout=3, retries=0)
-    ) as ydl:
-        candidates, errors = _search_candidates(ydl, query)
-        if not candidates:
-            if errors:
-                raise errors[-1]
-            raise TrackNotFoundError
-
-        ranked_candidates: list[tuple[float, Track]] = []
-        normalized_query = _normalize(query)
-        for track in candidates:
-            score = difflib.SequenceMatcher(
-                None,
-                normalized_query,
-                _normalize(f"{track.title} {track.artist or ''}"),
-            ).ratio()
-            ranked_candidates.append((score, track))
-
-        for _, track in sorted(ranked_candidates, reverse=True, key=lambda item: item[0]):
-            if track.duration is None:
-                continue
-            try:
-                info = ydl.extract_info(track.url, download=False)
-                return track, _mp3_stream_url(info)
-            except (yt_dlp.utils.DownloadError, TrackNotFoundError) as error:
-                logger.info(
-                    "Inline result unavailable from %s; trying another provider: %s",
-                    track.source,
-                    error,
-                )
-    raise TrackNotFoundError("No provider returned a direct MP3 audio stream.")
-
-
 def _track_from_entry(entry: dict, query: str, source: str) -> Track:
+    if source == "Mail.ru Music":
+        return _track_from_mailru_entry(entry, query)
+
     url = entry.get("webpage_url") or entry.get("original_url")
     if not url:
         raise TrackNotFoundError
@@ -188,12 +169,38 @@ def _track_from_entry(entry: dict, query: str, source: str) -> Track:
     )
 
 
+def _track_from_mailru_entry(entry: dict, query: str) -> Track:
+    url = entry.get("webpage_url") or entry.get("original_url")
+    raw_download_url = entry.get("url")
+    if not url or not raw_download_url:
+        raise TrackNotFoundError
+    download_url = urljoin("https://my.mail.ru", raw_download_url)
+    if urlparse(download_url).scheme not in {"http", "https"}:
+        raise TrackNotFoundError
+
+    duration = entry.get("duration")
+    if not isinstance(duration, (int, float)):
+        duration = None
+
+    artist = entry.get("artist") or entry.get("uploader")
+    return Track(
+        title=entry.get("track") or entry.get("title") or query,
+        artist=artist,
+        duration=duration,
+        url=url,
+        source="Mail.ru Music",
+        download_url=download_url,
+    )
+
+
 def _source_name(url: str) -> str:
     hostname = (urlparse(url).hostname or "").casefold()
     if "youtube" in hostname or hostname == "youtu.be":
         return "YouTube"
     if "soundcloud" in hostname:
         return "SoundCloud"
+    if hostname == "mail.ru" or hostname.endswith(".mail.ru"):
+        return "Mail.ru Music"
     return hostname or "Другой источник"
 
 
@@ -214,7 +221,7 @@ def download_track(track: Track, directory: str) -> Path:
         ],
     )
     with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.download([track.url])
+        ydl.download([track.download_url or track.url])
 
     audio_files = list(Path(directory).glob("*.mp3"))
     if len(audio_files) != 1:

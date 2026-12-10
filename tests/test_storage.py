@@ -74,6 +74,16 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await storage.allow_inline_query(505))
         self.assertTrue(await storage.allow_inline_query(506))
 
+    async def test_inline_audio_file_id_is_persisted(self) -> None:
+        self.assertIsNone(await storage.get_inline_audio_file_id("track-hash"))
+
+        await storage.save_inline_audio_file_id("track-hash", "telegram-file-id")
+
+        self.assertEqual(
+            await storage.get_inline_audio_file_id("track-hash"),
+            "telegram-file-id",
+        )
+
     async def test_concurrent_messages_cannot_bypass_spam_cooldown(self) -> None:
         await storage.register_user(303, "rapid_listener", "Rapid Listener")
         results = await asyncio.gather(

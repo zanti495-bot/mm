@@ -51,6 +51,11 @@ async def initialize() -> None:
                 user_id INTEGER PRIMARY KEY,
                 last_query REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS inline_audio_cache (
+                track_key TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
             """
         )
         await _ensure_column(
@@ -199,6 +204,31 @@ async def allow_inline_query(
         )
         await database.commit()
         return True
+
+
+async def get_inline_audio_file_id(track_key: str) -> str | None:
+    async with aiosqlite.connect(DATABASE_PATH) as database:
+        cursor = await database.execute(
+            "SELECT file_id FROM inline_audio_cache WHERE track_key = ?",
+            (track_key,),
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else None
+
+
+async def save_inline_audio_file_id(track_key: str, file_id: str) -> None:
+    async with aiosqlite.connect(DATABASE_PATH) as database:
+        await database.execute(
+            """
+            INSERT INTO inline_audio_cache(track_key, file_id, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(track_key) DO UPDATE SET
+                file_id = excluded.file_id,
+                created_at = excluded.created_at
+            """,
+            (track_key, file_id, time.time()),
+        )
+        await database.commit()
 
 
 async def create_request(user_id: int) -> int:

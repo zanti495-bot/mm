@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from music_bot.download_queue import DownloadQueue
-from music_bot.handlers import router
+from music_bot.handlers import router, wait_for_inline_audio_tasks
 from music_bot.settings import BOT_TOKEN
 from music_bot.storage import get_priority_user_ids, get_runtime_settings, initialize
 
@@ -33,6 +33,7 @@ async def main() -> None:
         await dispatcher.start_polling(bot, close_bot_session=False)
     finally:
         await download_queue.stop()
+        await wait_for_inline_audio_tasks()
         await bot.session.close()
 
 
