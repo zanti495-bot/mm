@@ -47,6 +47,10 @@ async def initialize() -> None:
                 failed INTEGER NOT NULL,
                 created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS inline_query_limits (
+                user_id INTEGER PRIMARY KEY,
+                last_query REAL NOT NULL
+            );
             """
         )
         await _ensure_column(
@@ -169,6 +173,32 @@ async def claim_rate_limit_notice(user_id: int, cooldown_seconds: int = 30) -> b
         )
         await database.commit()
         return cursor.rowcount == 1
+
+
+async def allow_inline_query(
+    user_id: int,
+    min_interval_seconds: float = 1.0,
+) -> bool:
+    now = time.time()
+    async with aiosqlite.connect(DATABASE_PATH) as database:
+        await database.execute("BEGIN IMMEDIATE")
+        cursor = await database.execute(
+            "SELECT last_query FROM inline_query_limits WHERE user_id = ?",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+        if row is not None and now - row[0] < min_interval_seconds:
+            await database.rollback()
+            return False
+        await database.execute(
+            """
+            INSERT INTO inline_query_limits(user_id, last_query) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET last_query = excluded.last_query
+            """,
+            (user_id, now),
+        )
+        await database.commit()
+        return True
 
 
 async def create_request(user_id: int) -> int:

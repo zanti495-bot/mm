@@ -69,6 +69,11 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await storage.get_runtime_settings())["spam_cooldown_seconds"], 30)
         self.assertEqual(await storage.get_priority_user_ids(), {202})
 
+    async def test_inline_queries_have_separate_rate_limit(self) -> None:
+        self.assertTrue(await storage.allow_inline_query(505))
+        self.assertFalse(await storage.allow_inline_query(505))
+        self.assertTrue(await storage.allow_inline_query(506))
+
     async def test_concurrent_messages_cannot_bypass_spam_cooldown(self) -> None:
         await storage.register_user(303, "rapid_listener", "Rapid Listener")
         results = await asyncio.gather(

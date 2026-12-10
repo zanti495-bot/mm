@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import hashlib
 import io
 import logging
 import shutil
@@ -7,6 +8,7 @@ import sys
 from datetime import datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 
+import yt_dlp
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
     TelegramAPIError,
@@ -19,6 +21,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    InlineQuery,
+    InlineQueryResultAudio,
     InlineKeyboardMarkup,
     Message,
     User,
@@ -31,6 +35,7 @@ from music_bot.download_queue import (
     QueueClosedError,
     QueueFullError,
 )
+from music_bot.music import TrackNotFoundError, search_inline_audio
 from music_bot.keyboards import (
     MAIN_KEYBOARD,
     admin_back_keyboard,
@@ -46,6 +51,7 @@ from music_bot.settings import ADMIN_IDS
 
 router = Router()
 logger = logging.getLogger(__name__)
+INLINE_QUERY_TIMEOUT_SECONDS = 8
 
 
 class BroadcastFlow(StatesGroup):
@@ -170,6 +176,56 @@ def _package_version(package: str) -> str:
         return version(package)
     except PackageNotFoundError:
         return "не установлен"
+
+
+@router.inline_query()
+async def inline_music_search(inline_query: InlineQuery) -> None:
+    query = inline_query.query.strip()
+    answer_options = {"cache_time": 0, "is_personal": True}
+    if len(query) < 2:
+        await inline_query.answer([], **answer_options)
+        return
+
+    user = inline_query.from_user
+    await _register_user(user)
+    if await storage.is_user_banned(user.id):
+        await inline_query.answer([], **answer_options)
+        return
+    if not await storage.allow_inline_query(user.id):
+        await inline_query.answer([], cache_time=1, is_personal=True)
+        return
+
+    runtime_settings = await storage.get_runtime_settings()
+    try:
+        track, audio_url = await asyncio.wait_for(
+            asyncio.to_thread(search_inline_audio, query),
+            timeout=INLINE_QUERY_TIMEOUT_SECONDS,
+        )
+    except (TrackNotFoundError, yt_dlp.utils.DownloadError, TimeoutError) as error:
+        logger.info("Inline music search failed for %r: %s", query, error)
+        await inline_query.answer([], **answer_options)
+        return
+
+    if track.duration is None or track.duration > (
+        runtime_settings["max_duration_minutes"] * 60
+    ):
+        await inline_query.answer([], **answer_options)
+        return
+
+    result_id = hashlib.sha256(
+        f"{inline_query.id}:{audio_url}".encode()
+    ).hexdigest()[:32]
+    title = track.title[:64]
+    caption = f"{track.title} — {track.artist}" if track.artist else track.title
+    result = InlineQueryResultAudio(
+        id=result_id,
+        audio_url=audio_url,
+        title=title,
+        performer=track.artist,
+        audio_duration=int(track.duration),
+        caption=caption[:1024],
+    )
+    await inline_query.answer([result], **answer_options)
 
 
 async def _edit_admin_message(
