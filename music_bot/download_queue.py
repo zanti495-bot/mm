@@ -3,22 +3,28 @@ import logging
 import tempfile
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
+import aiosqlite
 import yt_dlp
 from aiogram import Bot
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import FSInputFile
 
 from music_bot import storage
-from music_bot.keyboards import audio_actions_keyboard
 from music_bot.music import (
     AudioFileNotCreatedError,
+    Track,
     TrackNotFoundError,
     download_track,
+    format_audio_caption,
     search_track,
+    track_cache_key,
 )
 from music_bot.settings import (
     DOWNLOAD_WORKERS,
+    INLINE_CACHE_CHANNEL_ID,
     MAX_AUDIO_SIZE_BYTES,
     MAX_DURATION_SECONDS,
     MAX_PENDING_DOWNLOADS,
@@ -235,31 +241,35 @@ class DownloadQueue:
             )
             return
 
-        await self._set_status(job, "⬇️ Скачиваю аудио...")
         try:
-            with tempfile.TemporaryDirectory(prefix="telegram_music_") as temp_dir:
-                audio_path = await asyncio.to_thread(download_track, track, temp_dir)
-                if audio_path.stat().st_size > MAX_AUDIO_SIZE_BYTES:
-                    await self._fail(
-                        job,
-                        "too_large",
-                        "Файл больше 49 МиБ — Telegram не сможет его принять.",
-                    )
-                    return
-
+            track_key = track_cache_key(track)
+            cached_file_id = await storage.get_inline_audio_file_id(track_key)
+            if cached_file_id:
                 await self._set_status(job, "📤 Отправляю аудио...")
-                await self.bot.send_audio(
-                    chat_id=job.chat_id,
-                    audio=FSInputFile(audio_path),
-                    title=track.title,
-                    performer=track.artist,
-                    caption=(
-                        f"{track.title} — {track.artist}"
-                        if track.artist
-                        else track.title
-                    ),
-                    reply_markup=audio_actions_keyboard(track.url),
-                )
+                await self._send_audio(job, track, cached_file_id)
+            else:
+                await self._set_status(job, "⬇️ Скачиваю аудио...")
+                with tempfile.TemporaryDirectory(prefix="telegram_music_") as temp_dir:
+                    audio_path = await asyncio.to_thread(download_track, track, temp_dir)
+                    if audio_path.stat().st_size > MAX_AUDIO_SIZE_BYTES:
+                        await self._fail(
+                            job,
+                            "too_large",
+                            "Файл больше 49 МиБ — Telegram не сможет его принять.",
+                        )
+                        return
+
+                    cached_file_id = await self._cache_audio(
+                        track,
+                        track_key,
+                        audio_path,
+                    )
+                    await self._set_status(job, "📤 Отправляю аудио...")
+                    await self._send_audio(
+                        job,
+                        track,
+                        cached_file_id or FSInputFile(audio_path),
+                    )
         except AudioFileNotCreatedError:
             logger.exception("No audio file created for request %s", job.request_id)
             await self._fail(
@@ -295,6 +305,63 @@ class DownloadQueue:
 
         await storage.finish_request(job.request_id, "success")
         await self._set_status(job, "✅ Готово!")
+
+    async def _cache_audio(
+        self,
+        track: Track,
+        track_key: str,
+        audio_path: Path,
+    ) -> str | None:
+        if INLINE_CACHE_CHANNEL_ID is None:
+            return None
+
+        try:
+            message = await self.bot.send_audio(
+                chat_id=INLINE_CACHE_CHANNEL_ID,
+                audio=FSInputFile(audio_path),
+                title=track.title[:64],
+                performer=track.artist[:64] if track.artist else None,
+                caption=format_audio_caption(track.title, track.artist),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramAPIError:
+            logger.exception(
+                "Could not cache audio for track %s; sending it directly",
+                track_key,
+            )
+            return None
+
+        if message.audio is None:
+            logger.error(
+                "Telegram returned no audio for cached track %s; sending it directly",
+                track_key,
+            )
+            return None
+
+        file_id = message.audio.file_id
+        try:
+            await storage.save_inline_audio_file_id(track_key, file_id)
+        except aiosqlite.Error:
+            logger.exception(
+                "Could not persist cached audio for track %s",
+                track_key,
+            )
+        return file_id
+
+    async def _send_audio(
+        self,
+        job: DownloadJob,
+        track: Track,
+        audio: str | FSInputFile,
+    ) -> None:
+        await self.bot.send_audio(
+            chat_id=job.chat_id,
+            audio=audio,
+            title=track.title,
+            performer=track.artist,
+            caption=format_audio_caption(track.title, track.artist),
+            parse_mode=ParseMode.HTML,
+        )
 
     async def _fail(self, job: DownloadJob, status: str, message: str) -> None:
         await storage.finish_request(job.request_id, status)

@@ -280,17 +280,3 @@ def search_again_keyboard() -> InlineKeyboardMarkup:
             ]
         ]
     )
-
-
-def audio_actions_keyboard(source_url: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Источник", url=source_url),
-                InlineKeyboardButton(
-                    text="Найти ещё",
-                    callback_data="user:search",
-                ),
-            ]
-        ]
-    )

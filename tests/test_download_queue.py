@@ -1,14 +1,18 @@
 import asyncio
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram import Bot
+from aiogram.enums import ParseMode
 
 from music_bot.download_queue import (
     DownloadJob,
     DownloadQueue,
     QueueFullError,
 )
+from music_bot.music import Track, track_cache_key
 
 
 class ControlledQueue(DownloadQueue):
@@ -50,6 +54,160 @@ def job(request_id: int, user_id: int | None = None) -> DownloadJob:
 
 
 class DownloadQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sends_audio_with_linked_caption_and_no_keyboard(self) -> None:
+        bot = MagicMock(spec=Bot)
+        bot.send_audio = AsyncMock()
+        queue = DownloadQueue(bot=bot)
+        track = Track(
+            title="Song <title>",
+            artist="Artist & Band",
+            duration=180,
+            url="https://example.com/song",
+            source="Test",
+        )
+
+        def fake_to_thread(function, *args, **kwargs):
+            if function.__name__ == "search_track":
+                return track
+            audio_path = Path(args[1]) / "song.mp3"
+            audio_path.write_bytes(b"audio")
+            return audio_path
+
+        with (
+            patch("music_bot.download_queue.INLINE_CACHE_CHANNEL_ID", None),
+            patch(
+                "music_bot.download_queue.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=fake_to_thread,
+            ),
+            patch(
+                "music_bot.download_queue.storage.get_inline_audio_file_id",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "music_bot.download_queue.storage.set_request_source",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "music_bot.download_queue.storage.finish_request",
+                new_callable=AsyncMock,
+            ),
+            patch.object(queue, "_set_status", new_callable=AsyncMock),
+        ):
+            await queue._process(job(1))
+
+        kwargs = bot.send_audio.await_args.kwargs
+        self.assertIn(
+            "Song &lt;title&gt; — Artist &amp; Band\n\n"
+            '<b><a href="https://t.me/musicat_bot">СКАЧАТЬ МУЗЫКУ</a></b>',
+            kwargs["caption"],
+        )
+        self.assertEqual(kwargs["parse_mode"], ParseMode.HTML)
+        self.assertNotIn("reply_markup", kwargs)
+
+    async def test_caches_new_audio_in_channel_and_sends_its_file_id(self) -> None:
+        bot = MagicMock(spec=Bot)
+        bot.send_audio = AsyncMock(
+            side_effect=[
+                SimpleNamespace(audio=SimpleNamespace(file_id="cached-file-id")),
+                SimpleNamespace(audio=SimpleNamespace(file_id="user-file-id")),
+            ]
+        )
+        queue = DownloadQueue(bot=bot)
+        track = Track(
+            title="Song",
+            artist="Artist",
+            duration=180,
+            url="https://example.com/song",
+            source="Test",
+        )
+
+        def fake_to_thread(function, *args, **kwargs):
+            if function.__name__ == "search_track":
+                return track
+            audio_path = Path(args[1]) / "song.mp3"
+            audio_path.write_bytes(b"audio")
+            return audio_path
+
+        with (
+            patch("music_bot.download_queue.INLINE_CACHE_CHANNEL_ID", -1001234567890),
+            patch(
+                "music_bot.download_queue.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=fake_to_thread,
+            ),
+            patch(
+                "music_bot.download_queue.storage.get_inline_audio_file_id",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "music_bot.download_queue.storage.save_inline_audio_file_id",
+                new_callable=AsyncMock,
+            ) as save_file_id,
+            patch(
+                "music_bot.download_queue.storage.set_request_source",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "music_bot.download_queue.storage.finish_request",
+                new_callable=AsyncMock,
+            ),
+            patch.object(queue, "_set_status", new_callable=AsyncMock),
+        ):
+            await queue._process(job(1))
+
+        channel_send, user_send = (
+            call.kwargs for call in bot.send_audio.await_args_list
+        )
+        self.assertEqual(channel_send["chat_id"], -1001234567890)
+        self.assertEqual(user_send["audio"], "cached-file-id")
+        save_file_id.assert_awaited_once_with(
+            track_cache_key(track),
+            "cached-file-id",
+        )
+
+    async def test_reuses_cached_audio_without_downloading(self) -> None:
+        bot = MagicMock(spec=Bot)
+        bot.send_audio = AsyncMock()
+        queue = DownloadQueue(bot=bot)
+        track = Track(
+            title="Song",
+            artist="Artist",
+            duration=180,
+            url="https://example.com/song",
+            source="Test",
+        )
+
+        with (
+            patch(
+                "music_bot.download_queue.asyncio.to_thread",
+                new_callable=AsyncMock,
+                return_value=track,
+            ) as to_thread,
+            patch(
+                "music_bot.download_queue.storage.get_inline_audio_file_id",
+                new_callable=AsyncMock,
+                return_value="cached-file-id",
+            ) as get_file_id,
+            patch(
+                "music_bot.download_queue.storage.set_request_source",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "music_bot.download_queue.storage.finish_request",
+                new_callable=AsyncMock,
+            ),
+            patch.object(queue, "_set_status", new_callable=AsyncMock),
+        ):
+            await queue._process(job(1))
+
+        to_thread.assert_awaited_once()
+        get_file_id.assert_awaited_once_with(track_cache_key(track))
+        bot.send_audio.assert_awaited_once()
+        self.assertEqual(bot.send_audio.await_args.kwargs["audio"], "cached-file-id")
+
     async def test_processes_jobs_concurrently_in_fifo_start_order(self) -> None:
         queue = ControlledQueue(worker_count=2, max_pending=2)
         queue.start()

@@ -1,4 +1,6 @@
 import difflib
+import hashlib
+import html
 import logging
 import re
 from dataclasses import dataclass
@@ -28,6 +30,18 @@ class TrackNotFoundError(Exception):
 
 class AudioFileNotCreatedError(Exception):
     pass
+
+
+def track_cache_key(track: Track) -> str:
+    identity = f"{track.source}\0{track.url}\0{track.title}\0{track.artist or ''}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def format_audio_caption(title: str, artist: str | None) -> str:
+    metadata = f"{title} — {artist}" if artist else title
+    cta = '<b><a href="https://t.me/musicat_bot">СКАЧАТЬ МУЗЫКУ</a></b>'
+    metadata_limit = 1024 - len("\n\nСКАЧАТЬ МУЗЫКУ")
+    return f"{html.escape(metadata[:metadata_limit])}\n\n{cta}"
 
 
 def _ydl_options(**options: object) -> dict:

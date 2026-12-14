@@ -127,6 +127,9 @@ class InlineModeTests(unittest.IsolatedAsyncioTestCase):
         result = inline_query.answer.await_args.args[0][0]
         self.assertIsInstance(result, InlineQueryResultCachedAudio)
         self.assertEqual(result.audio_file_id, "telegram-file-id")
+        self.assertIn("СКАЧАТЬ МУЗЫКУ", result.caption)
+        self.assertIn("https://t.me/musicat_bot", result.caption)
+        self.assertEqual(result.parse_mode, "HTML")
         self.assertIn("inline_query", dispatcher.resolve_used_update_types())
 
     async def test_inline_query_does_not_return_tracks_over_configured_limit(self) -> None:

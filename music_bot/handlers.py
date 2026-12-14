@@ -12,6 +12,7 @@ from importlib.metadata import PackageNotFoundError, version
 import aiosqlite
 import yt_dlp
 from aiogram import Bot, F, Router
+from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramForbiddenError,
@@ -51,7 +52,9 @@ from music_bot.music import (
     Track,
     TrackNotFoundError,
     download_track,
+    format_audio_caption,
     search_track,
+    track_cache_key,
 )
 from music_bot.keyboards import (
     MAIN_KEYBOARD,
@@ -210,11 +213,6 @@ def _package_version(package: str) -> str:
         return "не установлен"
 
 
-def _inline_track_key(track: Track) -> str:
-    cache_identity = f"{track.source}\0{track.url}\0{track.title}\0{track.artist or ''}"
-    return hashlib.sha256(cache_identity.encode()).hexdigest()
-
-
 async def _prepare_inline_audio(bot: Bot, track: Track, track_key: str) -> str:
     if INLINE_CACHE_CHANNEL_ID is None:
         raise RuntimeError("INLINE_CACHE_CHANNEL_ID is not configured.")
@@ -345,7 +343,7 @@ async def inline_music_search(inline_query: InlineQuery) -> None:
         await inline_query.answer([], **answer_options)
         return
 
-    track_key = _inline_track_key(track)
+    track_key = track_cache_key(track)
     try:
         file_id = await storage.get_inline_audio_file_id(track_key)
         if file_id is None:
@@ -408,11 +406,11 @@ async def inline_music_search(inline_query: InlineQuery) -> None:
     result_id = hashlib.sha256(
         f"{inline_query.id}:{track_key}".encode()
     ).hexdigest()[:32]
-    caption = f"{track.title} — {track.artist}" if track.artist else track.title
     result = InlineQueryResultCachedAudio(
         id=result_id,
         audio_file_id=file_id,
-        caption=caption[:1024],
+        caption=format_audio_caption(track.title, track.artist),
+        parse_mode=ParseMode.HTML,
     )
     await inline_query.answer([result], **answer_options)
 
