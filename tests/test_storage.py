@@ -84,6 +84,18 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             "telegram-file-id",
         )
 
+    async def test_flyer_check_events_are_aggregated_without_user_ids(self) -> None:
+        await storage.record_flyer_check("allowed")
+        await storage.record_flyer_check("blocked")
+        await storage.record_flyer_check("error")
+
+        stats = await storage.get_flyer_check_stats(time.time() - 10)
+
+        self.assertEqual(
+            stats,
+            {"total": 3, "allowed": 1, "blocked": 1, "errors": 1},
+        )
+
     async def test_concurrent_messages_cannot_bypass_spam_cooldown(self) -> None:
         await storage.register_user(303, "rapid_listener", "Rapid Listener")
         results = await asyncio.gather(

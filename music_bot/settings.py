@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+FLYER_API_KEY = os.getenv("FLYER_API_KEY", "").strip()
 MAX_DURATION_SECONDS = 20 * 60
 MAX_AUDIO_SIZE_BYTES = 49 * 1024 * 1024
 DOWNLOAD_WORKERS = 2

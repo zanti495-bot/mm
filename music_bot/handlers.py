@@ -41,6 +41,11 @@ from music_bot.download_queue import (
     QueueClosedError,
     QueueFullError,
 )
+from music_bot.flyer import (
+    FlyerAPIError,
+    flyer_client,
+    flyer_gate_middleware,
+)
 from music_bot.music import (
     AudioFileNotCreatedError,
     Track,
@@ -57,6 +62,7 @@ from music_bot.keyboards import (
     admin_user_keyboard,
     broadcast_cancel_keyboard,
     broadcast_confirmation_keyboard,
+    flyer_admin_keyboard,
     search_again_keyboard,
 )
 from music_bot.settings import (
@@ -66,6 +72,9 @@ from music_bot.settings import (
 )
 
 router = Router()
+router.message.outer_middleware(flyer_gate_middleware)
+router.callback_query.outer_middleware(flyer_gate_middleware)
+router.inline_query.outer_middleware(flyer_gate_middleware)
 logger = logging.getLogger(__name__)
 INLINE_QUERY_TIMEOUT_SECONDS = 6
 INLINE_CACHE_WAIT_SECONDS = 1
@@ -441,6 +450,7 @@ async def start_handler(message: Message) -> None:
     )
 
 
+@router.message(Command("help"))
 @router.message(F.text == "ℹ️ Помощь")
 async def help_button_handler(message: Message) -> None:
     if message.from_user:
@@ -449,6 +459,21 @@ async def help_button_handler(message: Message) -> None:
         "🎵 Отправь название песни и, если знаешь, исполнителя — "
         "или пришли ссылку на трек. Я найду и отправлю аудио.\n"
         "⏱️ Длительность трека можно уточнить командой /start.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+@router.callback_query(F.data == "flyer:check")
+async def flyer_check_callback_handler(callback: CallbackQuery) -> None:
+    await callback.answer("Подписка подтверждена.")
+    chat_id = (
+        callback.message.chat.id
+        if isinstance(callback.message, Message)
+        else callback.from_user.id
+    )
+    await callback.bot.send_message(
+        chat_id=chat_id,
+        text="Доступ открыт. Повтори команду или отправь название песни.",
         reply_markup=MAIN_KEYBOARD,
     )
 
@@ -597,6 +622,56 @@ async def admin_callback_handler(
             callback,
             "Панель администратора",
             admin_keyboard(maintenance),
+        )
+    elif data in {"admin:flyer", "admin:flyer:refresh"}:
+        if not flyer_client.configured:
+            text = (
+                "Flyer не настроен.\n"
+                "Добавь FLYER_API_KEY в переменные окружения и перезапусти бота."
+            )
+        else:
+            try:
+                flyer_info = await flyer_client.get_me()
+            except FlyerAPIError as error:
+                logger.warning("Flyer admin status check failed: %s", error)
+                text = f"Не удалось проверить Flyer API: {error}"
+            else:
+                status = (
+                    "активен"
+                    if flyer_info.get("status") is True
+                    else "неактивен"
+                )
+                text = (
+                    "Интеграция Flyer:\n"
+                    f"Статус ключа: {status}\n"
+                    f"Тип ключа: {flyer_info.get('type', 'неизвестен')}\n"
+                    f"ID бота в сервисе: "
+                    f"{flyer_info.get('bot_id', 'не указан')}\n"
+                    f"Webhook: "
+                    f"{'настроен' if flyer_info.get('webhook') else 'не настроен'}"
+                )
+        await _edit_admin_message(
+            callback,
+            text,
+            flyer_admin_keyboard(),
+        )
+    elif data == "admin:flyer:stats":
+        lines = ["Статистика решений доступа Flyer (локальная):"]
+        for label, since in _period_starts()[:2]:
+            stats = await storage.get_flyer_check_stats(since)
+            lines.append(
+                f"\n{label}: всего {stats['total']}, "
+                f"допущено {stats['allowed']}, "
+                f"ограничено {stats['blocked']}, "
+                f"ошибок API {stats['errors']}"
+            )
+        lines.append(
+            "\nПоложительный результат проверки кешируется на 30 секунд."
+        )
+        await _edit_admin_message(
+            callback,
+            "\n".join(lines),
+            flyer_admin_keyboard(),
         )
     elif data == "admin:stats":
         lines = ["Статистика запросов:"]

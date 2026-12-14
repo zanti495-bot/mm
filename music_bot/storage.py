@@ -56,6 +56,14 @@ async def initialize() -> None:
                 file_id TEXT NOT NULL,
                 created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS flyer_check_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                outcome TEXT NOT NULL
+                    CHECK(outcome IN ('allowed', 'blocked', 'error')),
+                checked_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS flyer_check_events_checked_at_idx
+                ON flyer_check_events(checked_at);
             """
         )
         await _ensure_column(
@@ -229,6 +237,42 @@ async def save_inline_audio_file_id(track_key: str, file_id: str) -> None:
             (track_key, file_id, time.time()),
         )
         await database.commit()
+
+
+async def record_flyer_check(outcome: str) -> None:
+    if outcome not in {"allowed", "blocked", "error"}:
+        raise ValueError(f"Unknown Flyer check outcome: {outcome}")
+    async with aiosqlite.connect(DATABASE_PATH) as database:
+        await database.execute(
+            "INSERT INTO flyer_check_events(outcome, checked_at) VALUES (?, ?)",
+            (outcome, time.time()),
+        )
+        await database.commit()
+
+
+async def get_flyer_check_stats(since: float) -> dict[str, int]:
+    async with aiosqlite.connect(DATABASE_PATH) as database:
+        cursor = await database.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN outcome = 'allowed' THEN 1 ELSE 0 END) AS allowed,
+                SUM(CASE WHEN outcome = 'blocked' THEN 1 ELSE 0 END) AS blocked,
+                SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS errors
+            FROM flyer_check_events
+            WHERE checked_at >= ?
+            """,
+            (since,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise RuntimeError("SQLite did not return Flyer check statistics.")
+        return {
+            "total": row[0] or 0,
+            "allowed": row[1] or 0,
+            "blocked": row[2] or 0,
+            "errors": row[3] or 0,
+        }
 
 
 async def create_request(user_id: int) -> int:

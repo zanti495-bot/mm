@@ -69,6 +69,12 @@ def admin_keyboard(maintenance: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="Flyer: подписки",
+                    callback_data="admin:flyer",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=maintenance_text,
                     callback_data="admin:maintenance",
                 )
@@ -188,6 +194,31 @@ def admin_settings_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="Лимит запросов в час",
                     callback_data="admin:setting:max_requests_per_hour",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Назад в админ-панель",
+                    callback_data="admin:menu",
+                )
+            ],
+        ]
+    )
+
+
+def flyer_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Проверить API-ключ",
+                    callback_data="admin:flyer:refresh",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Статистика проверок",
+                    callback_data="admin:flyer:stats",
                 )
             ],
             [
